@@ -1,0 +1,2 @@
+# The service uses only the Python 3.11 standard library.
+# This file is intentionally empty of third-party requirements.

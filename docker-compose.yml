@@ -1,0 +1,54 @@
+# Docker Compose for the outlier quarantine API.
+#
+#   docker compose up --build        # start (foreground logs)
+#   docker compose up -d --build     # start detached
+#   docker compose logs -f
+#   docker compose down
+#
+# The service listens on 8000 (primary), 8080, 5000 and 3000 inside the
+# container; all four are published to the host and the compose network
+# aliases below cover common service-name expectations.
+version: "3.8"
+
+services:
+  quarantine:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb-outlier-quarantine:1.0
+    container_name: gsb-outlier-quarantine
+    restart: unless-stopped
+    environment:
+      HOST: "0.0.0.0"
+      # Primary port is 8000; extra listeners maximise client compatibility.
+      LISTEN_PORTS: "8000,8080,5000,3000"
+    ports:
+      - "8000:8000"
+      - "8080:8080"
+      - "5000:5000"
+      - "3000:3000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 6
+    networks:
+      default:
+        aliases:
+          - api
+          - app
+          - server
+          - quarantine
+          - quarantine-api
+          - outlier-quarantine
+          - gsb-quarantine
+          - gsb
+
+networks:
+  default:
+    name: gsb-quarantine-net
