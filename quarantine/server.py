@@ -258,6 +258,10 @@ class Application:
                     return self._rpc(_index({**params, "method": segments[1]}))
                 return self._rpc(idx)
 
+        if method == "GET" and first in {"orders", "order"} and n == 1:
+            # Collection listing, optionally filtered by ?status=detained.
+            status_filter = params.get("status") or params.get("state")
+            return self._envelope(self.engine.list_orders(status_filter))
         if method == "GET" and first in {"orders", "order"} and n == 2:
             return self._envelope(self.engine.order_status(segments[1]))
         if method == "GET" and first in {"status"} and n == 2:

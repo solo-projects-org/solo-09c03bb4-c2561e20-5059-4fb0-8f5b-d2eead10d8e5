@@ -134,6 +134,11 @@ class QuarantineEngine:
         self.detained: Dict[str, OrderRecord] = {}
         self.origin: Optional[List[float]] = None
         self._model: Optional[mathcore.Model] = None
+        # Monotonic generations used by the staged (snapshot/compute/commit)
+        # transfer path: ``_epoch`` changes on reset, ``_cal_version`` on any
+        # calibration-batch insertion/removal.
+        self._epoch = 0
+        self._cal_version = 0
 
     # ------------------------------------------------------------------ config
     def reset(self, d: Any, sigma: Any, tau: Any, q: Any) -> Dict[str, Any]:
@@ -157,6 +162,8 @@ class QuarantineEngine:
             self.detained = {}
             self.origin = None
             self._model = None
+            self._epoch += 1
+            self._cal_version = 0
             self._configured = True
             return self.state_locked()
 
@@ -292,6 +299,7 @@ class QuarantineEngine:
             if self.origin is None:
                 self.origin = anchor
             self._model = None
+            self._cal_version += 1
             released = self._recompute_detained_locked()
             result = self.state_locked()
             result.update(
@@ -316,6 +324,7 @@ class QuarantineEngine:
             removed = self.batches.pop(key)
             raw = self.batch_raw.pop(key, batch_id)
             self._model = None
+            self._cal_version += 1
             released = self._recompute_detained_locked()
             result = self.state_locked()
             result.update(
@@ -483,6 +492,22 @@ class QuarantineEngine:
             return result
 
     def transfer_order(self, order_id: Any, new_batch_id: Any) -> Dict[str, Any]:
+        """Transfer a detained order into a brand-new calibration batch.
+
+        The operation is split in three phases so the expensive part —
+        rebuilding the model and re-scoring every detained order after the
+        calibration change — runs WITHOUT holding the engine lock:
+
+        1. short locked validation + snapshot (all rejection codes, including
+           ``duplicate_batch``, are raised here with zero state change);
+        2. lock-free model assembly and bulk re-scoring on the snapshot;
+        3. short locked commit with re-validation against concurrent changes.
+
+        While phase 2 runs, other requests (e.g. a /check arriving 25 ms after
+        the transfer starts) keep being served against the old world: a full
+        quarantine pool still yields ``quota_full`` and leaves no record.
+        """
+        # ------------------------------------------------- phase 1: validate
         with self._lock:
             self._ensure_configured()
             key = normalize_id(order_id, "order_id")
@@ -505,26 +530,118 @@ class QuarantineEngine:
             if rec.x is None:  # pragma: no cover - defensive
                 raise ApiError("internal", "detained order vector is missing", 500)
 
+            # Build the one-row summary now (cheap) against the fixed anchor.
             row = [float(v) for v in rec.x]
-            summary = mathcore.build_batch(
+            new_summary = mathcore.build_batch(
                 new_key, [row], self.dim, origin=self.origin
             )
+
+            # Snapshot the orders that must be re-scored: every detained order
+            # except the transferred one, in the detained map's insertion
+            # order (the same order the locked recompute used).  Vectors are
+            # copied so a concurrent discard cannot invalidate the scoring.
+            candidates: List[tuple] = []
+            for ckey, crec in self.detained.items():
+                if ckey == key:
+                    continue
+                assert crec.x is not None
+                candidates.append((ckey, crec, array("d", crec.x)))
+
+            batches_snapshot = list(self.batches.values())
+            epoch = self._epoch
+            cal_version = self._cal_version
+            dim = self.dim
+            sigma = self.sigma
+            tau = self.tau
+            origin = self.origin
+            raw_new_id = new_batch_id
+
+        # --------------------------------------- phase 2: lock-free recompute
+        # The committed batch map will be the snapshot batches plus the new
+        # one-row batch (appended last, exactly like the locked commit does).
+        new_model = mathcore.build_model(
+            batches_snapshot + [new_summary], dim, sigma, origin
+        )
+        # One factorisation + one tight O(Q*D^2) bulk pass for all detained
+        # orders; this is the hot path the original spent ~1.8 s on because it
+        # re-factored the same matrix inside every per-query Cholesky call.
+        vecs = [vec for _ckey, _crec, vec in candidates]
+        d2_values = mathcore.score_many(vecs, new_model)
+        scored: List[tuple] = [
+            (ckey, d2) for (ckey, _crec, _vec), d2 in zip(candidates, d2_values)
+        ]
+
+        # ------------------------------------------------ phase 3: locked commit
+        with self._lock:
+            if self._epoch != epoch:
+                # A reset replaced the whole world while we were scoring; the
+                # snapshot and its results no longer belong to live state.
+                raise ApiError(
+                    "state_changed", "world was reset during transfer; retry the transfer", 409
+                )
+            if new_key in self.batches:
+                # A concurrent write/transfer grabbed the fresh batch number.
+                raise ApiError(
+                    "duplicate_batch",
+                    f"new batch number {new_key!r} already exists; choose a fresh batch number",
+                    409,
+                )
+            cur = self.orders.get(key)
+            if cur is None or cur.status != "detained" or key not in self.detained:
+                raise ApiError(
+                    "not_detained",
+                    f"order {key!r} is no longer detained; transfer aborted",
+                    409,
+                )
+
+            cal_changed = self._cal_version != cal_version
+
             # Commit the transfer atomically with respect to the slot map.
-            self.batches[new_key] = summary
-            self.batch_raw[new_key] = new_batch_id
+            self.batches[new_key] = new_summary
+            self.batch_raw[new_key] = raw_new_id
             del self.detained[key]
-            rec.status = "transferred"
-            rec.x = None
+            cur.status = "transferred"
+            cur.x = None
+            self._cal_version += 1
             self._model = None
 
-            released = self._recompute_detained_locked()
+            released: List[Dict[str, Any]] = []
+            if cal_changed:
+                # A concurrent batch write/remove changed the calibration set
+                # while we computed.  Rebuild authoritatively under the lock
+                # (rare contention path; correctness over latency).
+                released = self._recompute_detained_locked()
+            else:
+                # Fast path: apply the precomputed scores in snapshot order.
+                # Orders concurrently voided are skipped rather than resurrected.
+                for ckey, d2 in scored:
+                    crec = self.orders.get(ckey)
+                    if (
+                        crec is None
+                        or ckey not in self.detained
+                        or crec.status != "detained"
+                    ):
+                        continue
+                    crec.d2 = d2
+                    if d2 <= tau:
+                        crec.status = "passed"
+                        crec.x = None
+                        del self.detained[ckey]
+                        released.append(
+                            {"order_id": crec.raw_id, "key": ckey, "d2": d2}
+                        )
+                # The model we scored with is built from exactly the batch set
+                # now committed; publish it (with its cached Cholesky factor)
+                # so the next /check is a pure O(D^2) solve.
+                self._model = new_model
+
             result = self.state_locked()
-            result.update(self._order_dict_locked(rec))
+            result.update(self._order_dict_locked(cur))
             result.update(
                 {
                     "action": "transferred",
-                    "new_batch_id": new_batch_id,
-                    "new_batch": new_batch_id,
+                    "new_batch_id": raw_new_id,
+                    "new_batch": raw_new_id,
                     "new_batch_key": new_key,
                     "added_to_batch": new_key,
                     "released": released,

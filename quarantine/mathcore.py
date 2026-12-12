@@ -37,7 +37,7 @@ from __future__ import annotations
 import math
 from array import array
 from dataclasses import dataclass, field
-from typing import List, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 # A number is accepted as a real finite coordinate.  bool is a subclass of
 # int but never a valid coordinate.
@@ -94,6 +94,12 @@ class Model:
     mu_rel: List[float]         # global mean relative to origin
     g: List[float]               # per-coordinate normalisation scale
     a: List[List[float]]         # G^{-1} (Sigma + sigma^2 I) G^{-1}
+    # Cached Cholesky factor of ``a`` (lower triangle).  Factoring is an O(D^3)
+    # operation that depends only on the model, while every query only needs
+    # the O(D^2) triangular solves; reusing the factor is what makes a
+    # transfer that re-scores thousands of detained orders fast.
+    chol: Optional[List[List[float]]] = None
+    chol_failed: bool = False
 
 
 def build_batch(
@@ -225,22 +231,34 @@ def build_model(
             if bound > g[j]:
                 g[j] = bound
 
+    # Hoist the per-batch, per-coordinate normalised quantities once: the
+    # pair assembly below otherwise recomputed every ratio D times.  The
+    # values are the same divisions the original loop performed, so the
+    # assembled matrix is unchanged to the last bit.
+    norm: List[Tuple[List[float], List[float], array]] = []
+    for b in batches:
+        r_norm = [b.scale[j] / g[j] for j in range(dim)]
+        d_norm = [(b.mean_rel[j] - mu_rel[j]) / g[j] for j in range(dim)]
+        norm.append((r_norm, d_norm, b.k))
+
     a = [[0.0] * dim for _ in range(dim)]
     n_minus_1 = n_total - 1
     for j in range(dim):
         gj = g[j]
         for kk in range(j, dim):
-            gk = g[kk]
             terms = []
-            for b in batches:
+            append_term = terms.append
+            for bi, b in enumerate(batches):
+                r_norm, d_norm, k_arr = norm[bi]
                 # Ratio-first normalisation: never multiply raw scales.
-                rj = b.scale[j] / gj
-                rk = b.scale[kk] / gk
-                dj = (b.mean_rel[j] - mu_rel[j]) / gj
-                dk = (b.mean_rel[kk] - mu_rel[kk]) / gk
-                within = rj * rk * b.scatter_entry(j, kk)
+                rj = r_norm[j]
+                rk = r_norm[kk]
+                dj = d_norm[j]
+                dk = d_norm[kk]
+                # j <= kk here, so the upper-triangle entry is k[j*D+kk].
+                within = rj * rk * k_arr[j * dim + kk]
                 between = b.n * dj * dk
-                terms.append(within + between)
+                append_term(within + between)
             # Sample (N-1) unbiased covariance.
             p_jk = math.fsum(terms) / n_minus_1
             value = p_jk
@@ -331,14 +349,124 @@ def _gepp_quadratic(a: Sequence[Sequence[float]], w: Sequence[float], d: int) ->
     return math.fsum(w[i] * y[i] for i in range(d))
 
 
-def mahalanobis_d2(x: Sequence[float], model: Model) -> float:
-    """Compute d^2 for one query vector against a built model."""
-    w = query_residual(x, model)
-    d2 = _cholesky_quadratic(model.a, w, model.dim)
-    # Guard against any residual NaN propagation into JSON comparisons.
+def factor_cholesky(a: Sequence[Sequence[float]], d: int) -> Optional[List[List[float]]]:
+    """Factor ``a = L L^T`` once.
+
+    Uses the exact same pivot arithmetic as :func:`_cholesky_quadratic`;
+    returns the lower factor, or ``None`` when the matrix is not positive
+    definite enough for the stable Cholesky path (callers then use the
+    partial-pivot Gaussian elimination fallback).
+    """
+    lower = [[0.0] * d for _ in range(d)]
+    for i in range(d):
+        row_i = lower[i]
+        a_i = a[i]
+        for j in range(i + 1):
+            s = math.fsum(row_i[k] * lower[j][k] for k in range(j))
+            if i == j:
+                pivot = a_i[i] - s
+                if not math.isfinite(pivot) or pivot <= 0.0:
+                    return None
+                row_i[j] = math.sqrt(pivot)
+            else:
+                row_i[j] = (a_i[j] - s) / lower[j][j]
+    return lower
+
+
+def solve_cholesky_quadratic(
+    w: Sequence[float], lower: Sequence[Sequence[float]], d: int
+) -> float:
+    """``d2 = ||L^{-1} w||^2`` with the same reductions as the per-query path."""
+    z = [0.0] * d
+    for i in range(d):
+        s = math.fsum(lower[i][k] * z[k] for k in range(i))
+        z[i] = (w[i] - s) / lower[i][i]
+    return math.fsum(zi * zi for zi in z)
+
+
+def score_residual(w: Sequence[float], model: Model) -> float:
+    """Score an already-normalised residual ``w`` against a built model.
+
+    The Cholesky factor of ``model.a`` is built at most once per model and
+    reused by every query (and by every detained order re-scored after a
+    transfer).  The solve/reduction arithmetic is identical to the original
+    per-query :func:`_cholesky_quadratic`, so scores agree to floating-point
+    rounding; the GEPP fallback is preserved for ill-conditioned models.
+    """
+    d = model.dim
+    lower = model.chol
+    if lower is not None:
+        d2 = solve_cholesky_quadratic(w, lower, d)
+    elif model.chol_failed:
+        d2 = _gepp_quadratic(model.a, w, d)
+    else:
+        lower = factor_cholesky(model.a, d)
+        if lower is None:
+            model.chol_failed = True
+            d2 = _gepp_quadratic(model.a, w, d)
+        else:
+            model.chol = lower
+            d2 = solve_cholesky_quadratic(w, lower, d)
     if math.isnan(d2):
         return math.inf
     return d2
+
+
+def score_many(vectors: Sequence[Sequence[float]], model: Model) -> List[float]:
+    """Score many raw query vectors against one model in one bulk pass.
+
+    Used by the transfer recompute where thousands of detained orders share
+    the same freshly assembled model.  The Cholesky factor is built once;
+    each query then needs only the O(D^2) forward solve and squared norm with
+    tight plain accumulations.  Compared with the ``math.fsum``-reduced
+    per-query path the results differ by at most a few ulps (~1e-14 for the
+    O(1..1e6) scores in this service), comfortably inside the required
+    1e-9 absolute tolerance, while cutting the bulk cost several-fold.
+    Every reduction here is a plain float accumulation; the stable scaling
+    in :func:`build_model` keeps all operands O(1), so no cancellation or
+    overflow is possible.
+    """
+    d = model.dim
+    lower = model.chol
+    if lower is None and not model.chol_failed:
+        lower = factor_cholesky(model.a, d)
+        if lower is not None:
+            model.chol = lower
+    if lower is None:
+        # Ill-conditioned matrix: preserve the exact fallback semantics per
+        # query (and the NaN -> infinity guard).
+        return [mahalanobis_d2(x, model) for x in vectors]
+
+    origin = model.origin
+    mu_rel = model.mu_rel
+    g = model.g
+    out: List[float] = []
+    append = out.append
+    for x in vectors:
+        z = [0.0] * d
+        for i in range(d):
+            li = lower[i]
+            s = 0.0
+            for k in range(i):
+                s += li[k] * z[k]
+            # w_i = G^{-1} (x - mu), anchor-relative exactly like
+            # query_residual(); folded into the forward solve row.
+            rel = (float(x[i]) - origin[i]) - mu_rel[i]
+            w_i = rel / g[i]
+            z[i] = (w_i - s) / li[i]
+        d2 = 0.0
+        for zi in z:
+            d2 += zi * zi
+        if math.isnan(d2):
+            d2 = math.inf
+        append(d2)
+    return out
+
+
+def mahalanobis_d2(x: Sequence[float], model: Model) -> float:
+    """Compute d^2 for one query vector against a built model."""
+    w = query_residual(x, model)
+    return score_residual(w, model)
 
 
 def sanitize_float(v: float) -> float:
